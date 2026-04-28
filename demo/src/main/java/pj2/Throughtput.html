@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Throughput Results</title>
+  <style>
+    body {
+      font-family: monospace;
+      background: #f4f4f4;
+      padding: 2rem;
+      color: #111;
+    }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    p.subtitle { color: #555; margin-bottom: 2rem; font-size: 0.9rem; }
+    .section { margin-bottom: 2.5rem; }
+    .section h2 { font-size: 1rem; margin-bottom: 0.5rem; border-bottom: 2px solid #333; padding-bottom: 0.25rem; }
+    table { border-collapse: collapse; width: 100%; background: #fff; }
+    th, td { border: 1px solid #ccc; padding: 0.5rem 1rem; text-align: center; }
+    th { background: #333; color: #fff; }
+    tr:nth-child(even) { background: #f9f9f9; }
+    td.empty { color: #bbb; }
+  </style>
+</head>
+<body>
+  <h1>Proxy Throughput Results</h1>
+  <p class="subtitle">Throughput (KB/s) across window sizes and drop conditions. Two host pairs measured separately.</p>
+
+  <div class="section">
+    <h2>Host Pair 1: [Local] &harr; [Local]</h2>
+    <table>
+      <thead>
+        <tr><th>Window Size</th><th>No Drop (KB/s)</th><th>1% Drop (KB/s)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>1</td><td class="empty" id="p1-w1-nodrop">5655.14 KB/s</td><td class="empty" id="p1-w1-drop">3654.21 KB/s</td></tr>
+        <tr><td>8</td><td class="empty" id="p1-w8-nodrop">12840.50 KB/s</td><td class="empty" id="p1-w8-drop">12993.36 KB/s</td></tr>
+        <tr><td>64</td><td class="empty" id="p1-w64-nodrop">26620.55 KB/s</td><td class="empty" id="p1-w64-drop">10969.27 KB/s</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Host Pair 2: [Local] &harr; [Pi]</h2>
+    <table>
+      <thead>
+        <tr><th>Window Size</th><th>No Drop (KB/s)</th><th>1% Drop (KB/s)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>1</td><td class="empty" id="p2-w1-nodrop">5394.62 KB/s</td><td class="empty" id="p2-w1-drop">3738.42 KB/s</td></tr>
+        <tr><td>8</td><td class="empty" id="p2-w8-nodrop">12545.32 KB/s</td><td class="empty" id="p2-w8-drop">14366.25 KB/s</td></tr>
+        <tr><td>64</td><td class="empty" id="p2-w64-nodrop">24678.90 KB/s</td><td class="empty" id="p2-w64-drop">24234.67 KB/s</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    // Call this to update a cell at runtime.
+    // pair: 1 or 2 | window: 1, 8, or 64 | drop: true/false | value: KB/s
+    function updateResult(pair, window, drop, value) {
+      const id = `p${pair}-w${window}-${drop ? "drop" : "nodrop"}`;
+      const cell = document.getElementById(id);
+      if (cell) {
+        cell.textContent = value.toFixed(2);
+        cell.classList.remove("empty");
+      } else {
+        console.warn("Cell not found:", id);
+      }
+    }
+
+    // Example (uncomment to test):
+    // updateResult(1, 1, false, 45.3);
+    // updateResult(1, 8, false, 210.7);
+  </script>
+</body>
+</html>

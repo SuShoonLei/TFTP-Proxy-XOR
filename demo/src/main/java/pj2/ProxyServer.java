@@ -1,571 +1,313 @@
 package pj2;
-
 import java.io.*;
 import java.net.*;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.security.SecureRandom;
+import java.security.MessageDigest;
 import java.util.*;
-import java.util.concurrent.*;
 
-
+/**
+ * ProxyServer
+ * Usage:
+ *   java ProxyServer         (no drop)
+ *   java ProxyServer --drop  (simulate 1% packet drop)
+ *
+ * 1. Waits for a client connection
+ * 2. Does handshake (exchange random numbers -> XOR key)
+ * 3. Receives a URL from client (via yhgbfv cRRQ packet)
+ * 4. Checks cache; fetches via HTTP if not cached
+ * 5. Sends file using sliding window + RTO retransmission
+ *    - ACK reader runs in a separate thread so sending and
+ *      receiving ACKs never block each other
+ * 6. Measures throughput and writes result to throughput.html
+ */
 public class ProxyServer {
 
-    // ── Where DataServer lives ─────────────────────────────────────────
-    /** Default; override with {@code --data-host=name} for remote DataServer. */
-    String dataHost = "localhost";
-    /** UDP port where DataServer listens (default 8069; override with --data-port=). */
-    int dataPort = 8069;
-    static final int    BLKSIZE   = 1024;
-    static final int    MAX_PKT   = 65535;
+    private static final int    PORT       = 5050;
+    private static final int    TIMEOUT_MS = 1000; // initial RTO in ms
+    private static final String HTML_FILE  = "throughput.html";
 
-    // ── Packet opcodes ────────────────────────────────────────────────
-    static final int OP_RRQ           = 1;
-    static final int OP_DATA          = 3;
-    static final int OP_ACK           = 4;
-    static final int OP_ERROR         = 5;
-    static final int OP_HANDSHAKE     = 11;
-    static final int OP_HANDSHAKE_ACK = 12;
+    // Cache: URL -> file bytes
+    private static final Map<String, byte[]> cache = new LinkedHashMap<>();
+    private static final int MAX_CACHE = 10;
 
-    // ── Runtime config ────────────────────────────────────────────────
-    int    httpPort   = 8080;
-    int    windowSize = 8;
-    double dropRate   = 0.0;
-
-    /** Set when tftpFetch fails so the 502 page can explain why. */
-    volatile String lastFetchDetail = "";
-
-    static final int CACHE_MAX = 10;
-
-    static class CachedFile {
-        final byte[] data;
-        final String mime;
-        CachedFile(byte[] data, String mime) { this.data = data; this.mime = mime; }
-    }
-
-    final Map<String, CachedFile> cache = Collections.synchronizedMap(
-        new LinkedHashMap<String, CachedFile>(CACHE_MAX, 0.75f, true) {
-            @Override protected boolean removeEldestEntry(Map.Entry<String,CachedFile> e) {
-                boolean evict = size() > CACHE_MAX;
-                if (evict) System.out.println("[Cache] Evicted: " + e.getKey());
-                return evict;
-            }
-        }
-    );
+    private static boolean    dropEnabled = false;
+    private static final Random random    = new Random();
 
     public static void main(String[] args) throws Exception {
-        ProxyServer proxy = new ProxyServer();
-        for (String a : args) {
-            if (a.equals("--drop"))         proxy.dropRate   = 0.01;
-            if (a.startsWith("--window="))  proxy.windowSize = Integer.parseInt(a.substring(9));
-            if (a.startsWith("--port="))    proxy.httpPort   = Integer.parseInt(a.substring(7));
-            if (a.startsWith("--data-port=")) proxy.dataPort = Integer.parseInt(a.substring(12));
-            if (a.startsWith("--data-host=")) proxy.dataHost = a.substring(12);
-        }
-        proxy.run();
-    }
-
-    void run() throws Exception {
-        ExecutorService pool = Executors.newCachedThreadPool();
-        try (ServerSocket ss = new ServerSocket(httpPort)) {
-            System.out.println("ProxyServer (HTTP) — this is your web server; no Python needed.");
-            System.out.println("  Listening: http://localhost:" + httpPort);
-            System.out.println("  → DataServer must be running: UDP " + dataHost + ":" + dataPort);
-            System.out.println("  → Window size: " + windowSize);
-            System.out.println("  → Packet drop: " + (dropRate > 0 ? "1% ON" : "OFF"));
-            System.out.println();
-            System.out.println("In a BROWSER use this host (not http://picture.png):");
-            System.out.println("  http://localhost:" + httpPort + "/<filename>   e.g. /Su.png or /magic.png");
-            System.out.println("  (put files in Project2/photos/ or demo/photos/)");
-            System.out.println("Also: http://localhost:" + httpPort + "/throughput");
-
-            while (true) {
-                Socket client = ss.accept();
-                pool.submit(() -> handleHttpClient(client));
+        for (String arg : args) {
+            if (arg.equals("--drop")) {
+                dropEnabled = true;
+                System.out.println("Packet drop simulation ENABLED (1%)");
             }
         }
+
+        ServerSocket serverSocket = new ServerSocket(PORT);
+        System.out.println("Proxy listening on port " + PORT);
+
+        while (true) {
+            Socket socket = serverSocket.accept();
+            System.out.println("Client connected: " + socket.getInetAddress());
+            handleClient(socket);
+        }
     }
 
-    // ─────────────────────────────────────────────────────────────────
-    //  HTTP: handle one browser/client connection
-    // ─────────────────────────────────────────────────────────────────
-    void handleHttpClient(Socket client) {
-        try (client;
-             BufferedReader in  = new BufferedReader(
-                 new InputStreamReader(client.getInputStream(), StandardCharsets.ISO_8859_1));
-             OutputStream   out = client.getOutputStream()) {
+    private static void handleClient(Socket socket) throws Exception {
+        DataInputStream  in  = new DataInputStream(socket.getInputStream());
+        DataOutputStream out = new DataOutputStream(socket.getOutputStream());
 
-            // Read the first line of the HTTP request, e.g.:
-            //   "GET /Su.png HTTP/1.1"
-            //   "GET http://localhost:8080/magic.png HTTP/1.1"  (absolute form)
-            String line = in.readLine();
-            if (line == null || line.isBlank()) return;
+        // Step 1: Handshake - exchange random numbers -> XOR key
+        long myRandom    = new Random().nextLong();
+        long theirRandom = in.readLong();
+        out.writeLong(myRandom);
+        out.flush();
 
-            // Drain the rest of the headers (we don't need them)
-            String h;
-            while ((h = in.readLine()) != null && !h.isBlank()) {}
+        XorCipher cipher = new XorCipher(myRandom, theirRandom);
+        System.out.println("Handshake complete. Session key established.");
 
-            String[] parts  = line.split("\\s+");
-            String   method = parts.length > 0 ? parts[0] : "GET";
-            String   path   = parts.length > 1 ? parseRequestTarget(parts[1]) : "/";
+        // Step 2: Receive RRQ packet (URL + window size)
+        int    rrqLen = in.readInt();
+        byte[] rrqRaw = new byte[rrqLen];
+        in.readFully(rrqRaw);
 
-            // ── Special API endpoints ──────────────────────────────────
-            if (path.equals("/api/cache")) {
-                sendHtml(out, buildCachePage());
+        Packet rrq = Packet.parse(rrqRaw);
+        if (rrq.opcode != Packet.RRQ) {
+            System.out.println("Expected RRQ, got opcode: " + rrq.opcode);
+            socket.close();
+            return;
+        }
+
+        String url        = rrq.filename;
+        int    windowSize = rrq.windowSize;
+        System.out.println("Requested URL: " + url + " | Window size: " + windowSize);
+
+        // Step 3: Check cache or fetch via HTTP
+        byte[] fileData = cache.get(url);
+        if (fileData != null) {
+            System.out.println("Cache hit: " + url);
+        } else {
+            System.out.println("Cache miss. Fetching: " + url);
+            fileData = fetchHTTP(url);
+            if (fileData == null) {
+                byte[] err = Packet.buildError((short) 0, "Failed to fetch URL");
+                out.writeInt(err.length);
+                out.write(err);
+                out.flush();
+                socket.close();
                 return;
             }
-            if (path.equals("/throughput") || path.equals("/results")) {
-                sendHtml(out, buildThroughputPage());
-                return;
+            if (cache.size() >= MAX_CACHE) {
+                String oldest = cache.keySet().iterator().next();
+                cache.remove(oldest);
             }
-
-            // ── Regular file request ───────────────────────────────────
-            if (path.equals("/")) path = "/index.html";
-            serveFile(out, path);
-
-        } catch (Exception e) {
-            System.err.println("[Proxy] HTTP handler failed: " + e.getMessage());
-            e.printStackTrace();
+            cache.put(url, fileData);
         }
-    }
 
-    /**
-     * Path only: strips {@code ?query} and {@code #fragment}, handles
-     * absolute request-URLs, percent-decoding. Wrong MIME / empty responses
-     * in browsers often come from a raw {@code /file.png?...} path.
-     */
-    static String parseRequestTarget(String raw) {
-        if (raw == null || raw.isEmpty()) return "/";
-        int cut = raw.length();
-        int q = raw.indexOf('?');
-        int h = raw.indexOf('#');
-        if (q >= 0) cut = Math.min(cut, q);
-        if (h >= 0) cut = Math.min(cut, h);
-        String s = raw.substring(0, cut);
-        if (s.isEmpty()) return "/";
-        if (s.startsWith("http://") || s.startsWith("https://")) {
+        // Step 4: Split file into blocks
+        List<byte[]> blocks      = splitIntoBlocks(fileData);
+        int          totalBlocks = blocks.size();
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] hash = md.digest(fileData);
+        String hashHex = HexFormat.of().formatHex(hash);
+        System.out.println("Original file size: " + fileData.length + " bytes");
+        System.out.println("Original SHA-256: " + hashHex);
+        System.out.println("Sending " + totalBlocks + " blocks with window size " + windowSize);
+
+        // Step 5: Sliding window send with RTO retransmission
+        //
+        // Problem with single-threaded approach:
+        //   After filling the window, proxy blocks on in.readInt() waiting
+        //   for ACK. But if a packet was dropped, client keeps sending
+        //   duplicate ACKs while proxy is stuck — deadlock.
+        //
+        // Fix: ACK reader runs in its own thread. Sender loop just sends
+        //   and waits on a lock. ACK reader wakes it up when progress is made.
+
+        // Shared state — arrays so lambda can capture and modify them
+        final int[]     base          = {1};          // oldest unacked block
+        final int[]     nextSeq       = {1};          // next block to send
+        final double[]  estimatedRTT  = {TIMEOUT_MS};
+        final double[]  devRTT        = {0};
+        final int[]     rto           = {TIMEOUT_MS};
+        final long[]    sendTime      = new long[totalBlocks + 1];
+        final boolean[] retransmitting = {false};     // true while we are replaying lost packets
+        final Object    lock          = new Object(); // coordinates sender + ACK reader
+
+        long startTime = System.currentTimeMillis();
+
+        // --- ACK Reader Thread ---
+        // Reads ACKs continuously; updates base or triggers retransmit
+        Thread ackReader = new Thread(() -> {
             try {
-                URI u = new URI(s);
-                String p = u.getPath();
-                s = (p == null || p.isEmpty()) ? "/" : p;
-            } catch (URISyntaxException e) {
-                return "/";
+                while (true) {
+                    int    ackLen = in.readInt();
+                    byte[] ackRaw = new byte[ackLen];
+                    in.readFully(ackRaw);
+
+                    Packet ack = Packet.parse(ackRaw);
+                    if (ack.opcode != Packet.ACK) continue;
+
+                    int ackedBlock = ack.blockNumber;
+
+                    synchronized (lock) {
+                        if (ackedBlock >= base[0]) {
+                            // New ACK: update RTO, slide window forward
+                            System.out.println("ACK received for block " + ackedBlock);
+
+                            long sampleRTT  = System.currentTimeMillis() - sendTime[ackedBlock];
+                            estimatedRTT[0] = 0.875 * estimatedRTT[0] + 0.125 * sampleRTT;
+                            devRTT[0]       = 0.75  * devRTT[0] + 0.25 * Math.abs(sampleRTT - estimatedRTT[0]);
+                            rto[0]          = (int) (estimatedRTT[0] + 4 * devRTT[0]);
+
+                            base[0]           = ackedBlock + 1;
+                            retransmitting[0] = false; // fresh ACK — retransmit cycle is done
+                            lock.notifyAll();          // wake sender — window has space now
+
+                        } else if (!retransmitting[0]) {
+                            // Duplicate ACK and we are NOT already retransmitting:
+                            // trigger one retransmit and set the flag so we ignore
+                            // further duplicates until a new ACK arrives
+                            System.out.println("Duplicate ACK for block " + ackedBlock
+                                + " — retransmitting from block " + base[0]);
+                            nextSeq[0]        = base[0];
+                            retransmitting[0] = true;
+                            lock.notifyAll();
+
+                        } else {
+                            // Already retransmitting — ignore this duplicate ACK
+                            System.out.println("Ignoring duplicate ACK for block "
+                                + ackedBlock + " (retransmit already in progress)");
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                // Socket closed when transfer finishes — exit quietly
+            }
+        });
+        ackReader.setDaemon(true); // dies automatically when main thread finishes
+        ackReader.start();
+
+        // --- Sender Loop ---
+        // Sends packets within the window. Waits (releases lock) when
+        // window is full so ACK reader can make progress.
+        while (true) {
+            int     seqToSend;
+            byte[]  packetToSend;
+            boolean dropPacket;
+
+            synchronized (lock) {
+                // All blocks acknowledged — done
+                if (base[0] > totalBlocks) break;
+
+                // If window has space, prepare exactly one packet and let I/O happen outside the lock.
+                if (nextSeq[0] <= totalBlocks && nextSeq[0] < base[0] + windowSize) {
+                    seqToSend = nextSeq[0];
+
+                    byte[] block     = blocks.get(seqToSend - 1);
+                    byte[] encrypted = cipher.encrypt(block);
+                    packetToSend     = Packet.buildData(seqToSend, encrypted);
+
+                    sendTime[seqToSend] = System.currentTimeMillis();
+                    nextSeq[0]++;
+                    dropPacket = dropEnabled && random.nextInt(100) == 0;
+                } else {
+                    // Window is full (or all data has been sent). Wait for ACK progress or timeout.
+                    try {
+                        lock.wait(rto[0]);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+
+                    // If no ACK advanced base in time, trigger Go-Back-N style retransmission.
+                    if (base[0] <= totalBlocks) {
+                        long oldestSent = sendTime[base[0]];
+                        if (oldestSent > 0 && System.currentTimeMillis() - oldestSent > rto[0]) {
+                            System.out.println("RTO expired! Retransmitting from block " + base[0]);
+                            nextSeq[0] = base[0];
+                            rto[0]     = Math.min(rto[0] * 2, 60000); // exponential backoff
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Actual network I/O happens outside synchronized(lock) so ACK reader can slide base concurrently.
+            if (dropPacket) {
+                System.out.println("  [DROP simulated] block " + seqToSend);
+            } else {
+                out.writeInt(packetToSend.length);
+                out.write(packetToSend);
+                out.flush();
+                System.out.println("Sent block " + seqToSend);
             }
         }
+
+
+        // Step 6: Measure throughput and update throughput.html
+        long   elapsedMs  = System.currentTimeMillis() - startTime;
+        double seconds    = elapsedMs / 1000.0;
+        double kilobytes  = fileData.length / 1024.0;
+        double throughput = kilobytes / seconds;
+
+        System.out.printf("Transfer complete. Throughput: %.2f KB/s%n", throughput);
+        updateHTML(windowSize, dropEnabled, throughput);
+
+        socket.close();
+    }
+
+    // Write throughput result into throughput.html (pair 1, localhost)
+    private static void updateHTML(int windowSize, boolean drop, double throughputKBs) {
         try {
-            s = URLDecoder.decode(s, StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException ignored) { /* malformed % */ }
-        if (!s.startsWith("/")) s = "/" + s;
-        return s.isEmpty() ? "/" : s;
+            File   file    = new File(HTML_FILE);
+            String content = Files.readString(file.toPath());
+
+            String dropLabel = drop ? "drop" : "nodrop";
+            String cellId    = "p1-w" + windowSize + "-" + dropLabel;
+
+            String oldCell = "id=\"" + cellId + "\">-<";
+            String newCell = "id=\"" + cellId + "\">" + String.format("%.2f", throughputKBs) + "<";
+
+            if (content.contains(oldCell)) {
+                content = content.replace(oldCell, newCell);
+                content = content.replace(
+                    "class=\"empty\" id=\"" + cellId + "\"",
+                    "id=\"" + cellId + "\""
+                );
+                Files.writeString(file.toPath(), content);
+                System.out.println("Updated " + HTML_FILE + " cell: " + cellId);
+            } else {
+                System.out.println("Cell already filled or not found: " + cellId);
+            }
+        } catch (IOException e) {
+            System.out.println("Could not update HTML: " + e.getMessage());
+        }
     }
 
-    // ─────────────────────────────────────────────────────────────────
-    //  Serve a file: check cache first, then fetch from DataServer
-    // ─────────────────────────────────────────────────────────────────
-    void serveFile(OutputStream out, String filePath) throws Exception {
-        // Check the cache first
-        CachedFile cached;
-        synchronized (cache) { cached = cache.get(filePath); }
-
-        if (cached != null) {
-            System.out.println("[Proxy] Cache HIT: " + filePath);
-            sendBytes(out, 200, cached.mime, cached.data, "HIT");
-            return;
-        }
-
-        // Cache MISS → fetch from DataServer via TFTP+XOR
-        System.out.println("[Proxy] Cache MISS: " + filePath + " → fetching from DataServer...");
-        CachedFile fetched = tftpFetch(filePath);
-
-        if (fetched == null) {
-            String msg = "<h1>502 Bad Gateway</h1><p>Could not fetch: " + esc(filePath) + "</p>";
-            if (lastFetchDetail != null && !lastFetchDetail.isEmpty()) {
-                msg += "<p style='color:#c00'><b>Reason:</b> " + esc(lastFetchDetail) + "</p>";
-            }
-            msg += "<p>Check: (1) <code>DataServer</code> is running on UDP " + dataPort
-                + ", (2) put the file in <code>Project2/photos/</code> or <code>demo/photos/</code> "
-                + "(filenames are matched case-insensitively, e.g. <code>Su.png</code> vs <code>su.PNG</code>).</p>";
-            sendHtml(out, msg);
-            return;
-        }
-
-        // Store in cache and respond
-        synchronized (cache) { cache.put(filePath, fetched); }
-        System.out.println("[Proxy] Fetched and cached: " + filePath
-            + " (" + fetched.data.length + " bytes)");
-        sendBytes(out, 200, fetched.mime, fetched.data, "MISS");
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  TFTP+XOR client: fetch one file from DataServer
-    // ─────────────────────────────────────────────────────────────────
-    CachedFile tftpFetch(String filePath) {
-        lastFetchDetail = "";
-        try (DatagramSocket sock = new DatagramSocket()) {
-            sock.setSoTimeout(5000);
-            InetAddress ds = InetAddress.getByName(dataHost);
-
-            // ── Step 1: Send RRQ ───────────────────────────────────────
-            byte[] rrq = buildRRQ(filePath, windowSize);
-            sock.send(new DatagramPacket(rrq, rrq.length, ds, dataPort));
-
-            byte[]         buf = new byte[MAX_PKT];
-            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-
-            // ── Step 2: Receive HANDSHAKE ──────────────────────────────
-            //  The DataServer replies from a NEW ephemeral port (its session port).
-            //  We must remember that port — all future packets for THIS session
-            //  come from it.
-            sock.receive(pkt);
-            int sessionPort = pkt.getPort();   // DataServer's session port
-
-            if (opcode(buf) == OP_ERROR) {
-                lastFetchDetail = errorMsg(buf, pkt.getLength());
-                System.err.println("[Proxy] Server error: " + lastFetchDetail);
-                return null;
-            }
-            if (opcode(buf) != OP_HANDSHAKE) {
-                lastFetchDetail = "Expected HANDSHAKE, got opcode " + opcode(buf);
-                System.err.println("[Proxy] " + lastFetchDetail);
-                return null;
-            }
-
-            long serverNonce = nonce(buf);
-
-            // ── Step 3: Send HANDSHAKE_ACK with our own nonce ──────────
-            SecureRandom rng   = new SecureRandom();
-            long myNonce       = rng.nextLong();
-            byte[] ack = buildHandshake(OP_HANDSHAKE_ACK, rng.nextInt(), myNonce);
-            sock.send(new DatagramPacket(ack, ack.length, ds, sessionPort));
-
-            // Both sides compute the same key: serverNonce XOR myNonce
-            long xorKey = serverNonce ^ myNonce;
-            if (xorKey == 0) xorKey = 0xDEADBEEFL;
-            System.out.printf("[Proxy] Session key: 0x%016X%n", xorKey);
-
-            // ── Step 4: Receive DATA blocks ────────────────────────────
-            //  We use a sliding window receiver:
-            //   - Keep a buffer of out-of-order blocks
-            //   - Send cumulative ACK = highest in-order block received
-            //   - Reassemble blocks in order into the output stream
-            //
-            ByteArrayOutputStream assembled = new ByteArrayOutputStream();
-            TreeMap<Integer,byte[]> outOfOrder = new TreeMap<>();
-            int  nextExpected = 1;
-            int  retransmits  = 0;
-            double rto        = 1000;
-            double srtt       = -1, rttvar = 0;
-            Map<Integer,Long> sentAck = new HashMap<>();
-            boolean done      = false;
-
-            while (!done) {
-                sock.setSoTimeout((int) Math.max(200, rto));
-                pkt = new DatagramPacket(buf, buf.length);
-
-                try {
-                    sock.receive(pkt);
-                    // Optional 1% loss on receive (same flag as DataServer --drop)
-                    if (dropRate > 0 && Math.random() < dropRate) {
-                        continue;
-                    }
-                } catch (SocketTimeoutException e) {
-                    // Re-send cumulative ACK so DataServer knows where we stopped
-                    rto = Math.min(60000, rto * 2);
-                    retransmits++;
-                    byte[] cumAck = buildAck(nextExpected - 1);
-                    sock.send(new DatagramPacket(cumAck, cumAck.length, ds, sessionPort));
-                    continue;
-                }
-
-                // Ignore packets from wrong port (stale from previous session)
-                if (pkt.getPort() != sessionPort) continue;
-
-                if (opcode(buf) == OP_ERROR) {
-                    lastFetchDetail = errorMsg(buf, pkt.getLength());
-                    System.err.println("[Proxy] TFTP error: " + lastFetchDetail);
-                    return null;
-                }
-                if (opcode(buf) != OP_DATA) continue;
-
-                int seqno = seqno(buf);
-
-                // Only accept blocks within our window
-                if (seqno < nextExpected || seqno >= nextExpected + windowSize) {
-                    // Out-of-window: send a duplicate ACK to help the server
-                    byte[] dupAck = buildAck(nextExpected - 1);
-                    sock.send(new DatagramPacket(dupAck, dupAck.length, ds, sessionPort));
-                    continue;
-                }
-
-                // Extract and DECRYPT the payload
-                int    payloadLen = pkt.getLength() - 4;
-                byte[] encrypted  = Arrays.copyOfRange(buf, 4, 4 + payloadLen);
-                int    blockIndex = seqno - 1;   // 0-based for encryption
-                byte[] plain      = xorDecrypt(encrypted, xorKey, blockIndex);
-
-                // Buffer this block (may be out of order)
-                outOfOrder.put(seqno, plain);
-
-                // Drain any consecutive in-order blocks into the output
-                while (!outOfOrder.isEmpty() && outOfOrder.firstKey() == nextExpected) {
-                    assembled.write(outOfOrder.remove(nextExpected));
-                    nextExpected++;
-                }
-
-                // Update RTT estimate
-                Long t = sentAck.get(seqno);
-                if (t != null) {
-                    double sample = System.currentTimeMillis() - t;
-                    if (srtt < 0) { srtt = sample; rttvar = sample / 2.0; }
-                    else {
-                        rttvar = 0.75 * rttvar + 0.25 * Math.abs(srtt - sample);
-                        srtt   = 0.875 * srtt   + 0.125 * sample;
-                    }
-                    rto = Math.min(60000, Math.max(200, srtt + 4 * rttvar));
-                }
-
-                // Send cumulative ACK
-                byte[] cumAck = buildAck(nextExpected - 1);
-                sentAck.put(nextExpected - 1, System.currentTimeMillis());
-                sock.send(new DatagramPacket(cumAck, cumAck.length, ds, sessionPort));
-
-                // RFC 1350: the last block is shorter than BLKSIZE
-                if (payloadLen < BLKSIZE) done = true;
-            }
-
-            byte[] data = assembled.toByteArray();
-            System.out.printf("[Proxy] Received %d bytes  retransmits=%d%n",
-                data.length, retransmits);
-
-            // ── Step 5: Validate — write to /tmp and compare ──────────
-            validate(filePath, data);
-
-            return new CachedFile(data, mimeFor(filePath));
-
+    // Fetch a file from a URL using HTTP
+    private static byte[] fetchHTTP(String urlStr) {
+        try {
+            URL               url  = new URL(urlStr);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            InputStream is  = conn.getInputStream();
+            byte[]      buf = is.readAllBytes();
+            is.close();
+            return buf;
         } catch (Exception e) {
-            lastFetchDetail = e.getMessage() != null ? e.getMessage() : e.toString();
-            System.err.println("[Proxy] Fetch failed: " + lastFetchDetail);
+            System.out.println("HTTP fetch error: " + e.getMessage());
             return null;
         }
     }
 
-    static String esc(String s) {
-        if (s == null) return "";
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-    }
-
-    /** Same rules as DataServer: {@code photos/} or {@code ../photos/}, case-insensitive name. */
-    static File findOriginalForCompare(String name) {
-        for (String root : new String[] { "../photos", "photos" }) {
-            File exact = new File(root, name);
-            if (exact.isFile()) return exact;
-            File dir = new File(root);
-            if (!dir.isDirectory()) continue;
-            String[] list = dir.list();
-            if (list == null) continue;
-            String want = name.toLowerCase(Locale.ROOT);
-            for (String n : list) {
-                if (n != null && n.toLowerCase(Locale.ROOT).equals(want)) {
-                    return new File(dir, n);
-                }
-            }
+    // Split file bytes into 512-byte blocks
+    private static List<byte[]> splitIntoBlocks(byte[] data) {
+        List<byte[]> blocks = new ArrayList<>();
+        int i = 0;
+        while (i < data.length) {
+            int    end   = Math.min(i + Packet.BLOCK_SIZE, data.length);
+            byte[] block = Arrays.copyOfRange(data, i, end);
+            blocks.add(block);
+            i = end;
         }
-        return new File("photos", name);
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  Validate by writing to /tmp and comparing with the source
-    // ─────────────────────────────────────────────────────────────────
-    static void validate(String path, byte[] data) {
-        try {
-            String fname = path.replaceAll("^/+", "").replace('/', '_');
-            Path   dir   = Paths.get("/tmp/proxy_recv");
-            Files.createDirectories(dir);
-            Path   tmp   = dir.resolve(fname);
-            Files.write(tmp, data);
-
-            String baseName = path.replaceAll("^/+", "");
-            File orig = findOriginalForCompare(baseName);
-            if (!orig.isFile()) {
-                System.out.println("[Validate] No source file to compare (looked in photos/ and ../photos/).");
-                return;
-            }
-            int rc = new ProcessBuilder("cmp", "--silent",
-                         orig.getAbsolutePath(), tmp.toString())
-                     .redirectErrorStream(true).start().waitFor();
-            System.out.println("[Validate] " + (rc == 0 ? "✓ MATCH" : "✗ MISMATCH")
-                + "  " + tmp);
-        } catch (Exception e) {
-            System.err.println("[Validate] " + e.getMessage());
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  XOR Decrypt  (identical to encrypt — XOR is its own inverse)
-    // ─────────────────────────────────────────────────────────────────
-    static byte[] xorDecrypt(byte[] input, long masterKey, int blockIndex) {
-        long   seed   = masterKey ^ ((long) blockIndex << 16);
-        if (seed == 0) seed = 0xCAFEBABEL;
-        byte[] output = new byte[input.length];
-        for (int i = 0; i < input.length; i++) {
-            seed ^= (seed << 13);
-            seed ^= (seed >>> 7);
-            seed ^= (seed << 17);
-            output[i] = (byte) (input[i] ^ seed);
-        }
-        return output;
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  Packet builders
-    // ─────────────────────────────────────────────────────────────────
-
-    /** Build an RRQ packet with windowsize option. */
-    static byte[] buildRRQ(String filename, int winSize) {
-        String s = "\u0000\u0001" + filename + "\u0000octet\u0000windowsize\u0000" + winSize + "\u0000";
-        return s.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
-    }
-
-    /** Build a 4-byte ACK: [0x00][0x04][blockHi][blockLo] */
-    static byte[] buildAck(int blockNum) {
-        return new byte[]{0, (byte) OP_ACK,
-                          (byte)(blockNum >> 8), (byte)(blockNum & 0xFF)};
-    }
-
-    /** Build a HANDSHAKE or HANDSHAKE_ACK packet: 14 bytes. */
-    static byte[] buildHandshake(int opcode, int id, long nonce) {
-        byte[] b = new byte[14];
-        b[0] = 0; b[1] = (byte) opcode;
-        b[2] = (byte)(id >> 24); b[3] = (byte)(id >> 16);
-        b[4] = (byte)(id >>  8); b[5] = (byte) id;
-        for (int i = 0; i < 8; i++) b[6 + i] = (byte)(nonce >> (56 - 8*i));
-        return b;
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  Packet parsers
-    // ─────────────────────────────────────────────────────────────────
-
-    static int opcode(byte[] buf) {
-        return ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
-    }
-    static int seqno(byte[] buf) {
-        return ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
-    }
-    static long nonce(byte[] buf) {
-        long n = 0;
-        for (int i = 0; i < 8; i++) n = (n << 8) | (buf[6 + i] & 0xFF);
-        return n;
-    }
-    static String errorMsg(byte[] buf, int len) {
-        return len > 4 ? new String(buf, 4, len - 5) : "(no message)";
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  HTTP response helpers
-    // ─────────────────────────────────────────────────────────────────
-
-    /** Send a byte array as an HTTP response. */
-    void sendBytes(OutputStream out, int status, String mime,
-                   byte[] body, String cacheStatus) throws IOException {
-        StringBuilder hdr = new StringBuilder();
-        hdr.append("HTTP/1.1 ").append(status).append(" OK\r\n");
-        hdr.append("Content-Type: ").append(mime).append("\r\n");
-        hdr.append("Content-Length: ").append(body.length).append("\r\n");
-        hdr.append("X-Cache: ").append(cacheStatus).append("\r\n");
-        hdr.append("Access-Control-Allow-Origin: *\r\n");
-        if (mime != null && mime.startsWith("image/")) {
-            hdr.append("Content-Disposition: inline\r\n");
-        }
-        hdr.append("Connection: close\r\n\r\n");
-        out.write(hdr.toString().getBytes("US-ASCII"));
-        out.write(body);
-        out.flush();
-    }
-
-    /** Send an HTML string as an HTTP response. */
-    void sendHtml(OutputStream out, String html) throws IOException {
-        sendBytes(out, 200, "text/html; charset=utf-8",
-                  html.getBytes("UTF-8"), "N/A");
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  Cache status page (served at /api/cache)
-    // ─────────────────────────────────────────────────────────────────
-    String buildCachePage() {
-        StringBuilder sb = new StringBuilder(
-            "<html><head><title>Proxy Cache</title>" +
-            "<style>body{font-family:monospace;background:#111;color:#eee;padding:2rem}" +
-            "table{border-collapse:collapse;width:100%}" +
-            "th,td{border:1px solid #444;padding:8px;text-align:left}" +
-            "th{background:#222}</style></head><body>" +
-            "<h2>Proxy Cache Contents</h2><table>" +
-            "<tr><th>Path</th><th>Size (bytes)</th><th>MIME</th></tr>");
-        synchronized (cache) {
-            if (cache.isEmpty()) {
-                sb.append("<tr><td colspan=3>(empty)</td></tr>");
-            } else {
-                for (Map.Entry<String, CachedFile> e : cache.entrySet()) {
-                    sb.append("<tr><td><a href='").append(e.getKey())
-                      .append("' style='color:#7af'>").append(e.getKey()).append("</a></td>")
-                      .append("<td>").append(e.getValue().data.length).append("</td>")
-                      .append("<td>").append(e.getValue().mime).append("</td></tr>");
-                }
-            }
-        }
-        sb.append("</table><br><a href='/api/cache'>Refresh</a> · <a href='/throughput'>Throughput</a></body></html>");
-        return sb.toString();
-    }
-
-    /**
-     * Throughput: Pair A = DataServer and ProxyServer on one physical host (localhost).
-     * Pair B = DataServer on host A, ProxyServer + HTTP client on host B; proxy uses {@code --data-host=}
-     * with A’s address. kbps come from DataServer’s “Done … kbps” line. Pair A numbers were measured
-     * Apr 2026. Pair B: replace — in the second table after measuring gcc (DataServer) → pi (Proxy).
-     */
-    String buildThroughputPage() {
-        return "<!DOCTYPE html><html><head><meta charset='utf-8'><title>TFTP proxy throughput</title>"
-            + "<style>body{font-family:system-ui,Segoe UI,sans-serif;background:#1a1a2e;color:#eee;max-width:960px;margin:2rem auto;padding:0 1rem}"
-            + "table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #444;padding:10px;text-align:left}"
-            + "th{background:#16213e}caption{text-align:left;font-weight:bold;margin-bottom:.5rem}"
-            + "code{background:#0f3460;padding:2px 6px;border-radius:4px}"
-            + ".note{font-size:.9rem;color:#bbb;margin-top:.5rem}</style></head><body>"
-            + "<h1>Throughput</h1>"
-            + "<p class='note'>Effective kbps = payload bits ÷ wall-clock transfer time, printed by <code>DataServer</code> when each transfer completes. "
-            + "Use the same file sizes and window/drop flags for both pairs so the tables are comparable.</p>"
-            + "<table>"
-            + "<caption>Host pair A — one physical machine: <code>DataServer</code> and <code>ProxyServer</code> on Sus-MacBook-Pro; UDP to <code>localhost</code> (measured)</caption>"
-            + "<tr><th>Window</th><th>No drop (kbps)</th><th>1% drop (kbps)</th></tr>"
-            + "<tr><td>1</td><td>189,788</td><td>1,934</td></tr>"
-            + "<tr><td>8</td><td>446,203</td><td>1,965</td></tr>"
-            + "<tr><td>64</td><td>455,903</td><td>7,481</td></tr>"
-            + "</table>"
-            + "<table>"
-            + "<caption>Host pair B — gcc.cs.oswego.edu (DataServer) → pi.cs.oswego.edu (ProxyServer), "
-            + "measured over SUNY Oswego LAN</caption>"
-            + "<tr><th>Window</th><th>No drop (kbps)</th><th>1% drop (kbps)</th></tr>"
-            + "<tr><td>1</td><td>—</td><td>—</td></tr>"
-            + "<tr><td>8</td><td>—</td><td>—</td></tr>"
-            + "<tr><td>64</td><td>—</td><td>—</td></tr>"
-            + "</table>"
-            + "<p class='note'>Pair A: no-drop runs used a 5 MiB file; 1% drop runs used 200 KiB (large file + drop is slow). "
-            + "Use the same sizes for Pair B when you record numbers.</p>"
-            + "<p><a href='/'>Home</a> · <a href='/api/cache'>Cache</a></p>"
-            + "</body></html>";
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    //  MIME type lookup
-    // ─────────────────────────────────────────────────────────────────
-    static String mimeFor(String filename) {
-        String f = filename.toLowerCase();
-        if (f.endsWith(".png"))                return "image/png";
-        if (f.endsWith(".jpg")||f.endsWith(".jpeg")) return "image/jpeg";
-        if (f.endsWith(".gif"))                return "image/gif";
-        if (f.endsWith(".html")||f.endsWith(".htm")) return "text/html";
-        if (f.endsWith(".txt"))                return "text/plain";
-        if (f.endsWith(".css"))                return "text/css";
-        if (f.endsWith(".js"))                 return "application/javascript";
-        return "application/octet-stream";
+        return blocks;
     }
 }
