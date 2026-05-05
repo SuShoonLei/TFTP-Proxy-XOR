@@ -18,19 +18,22 @@ import java.util.*;
  * 5. Sends file using sliding window + RTO retransmission
  *    - ACK reader runs in a separate thread so sending and
  *      receiving ACKs never block each other
- * 6. Measures throughput and writes result to throughput.html
+ * 6. Measures throughput and writes result to the HTML table file
  */
 public class ProxyServer {
 
     private static final int    PORT       = 5050;
     private static final int    TIMEOUT_MS = 1000; // initial RTO in ms
-    private static final String HTML_FILE  = "throughput.html";
+    // Keep both names because the project currently uses "Throughtput.html".
+    private static final String HTML_FILE_PRIMARY   = "Throughtput.html";
+    private static final String HTML_FILE_FALLBACK  = "throughput.html";
 
     // Cache: URL -> file bytes
     private static final Map<String, byte[]> cache = new LinkedHashMap<>();
     private static final int MAX_CACHE = 10;
 
     private static boolean    dropEnabled = false;
+    private static int        pairNumber  = 1; // default to pair 1
     private static final Random random    = new Random();
 
     public static void main(String[] args) throws Exception {
@@ -38,6 +41,10 @@ public class ProxyServer {
             if (arg.equals("--drop")) {
                 dropEnabled = true;
                 System.out.println("Packet drop simulation ENABLED (1%)");
+            }
+            if (arg.startsWith("--pair=")) {
+                pairNumber = Integer.parseInt(arg.substring(7));
+                System.out.println("Host pair set to: " + pairNumber);
             }
         }
 
@@ -112,132 +119,73 @@ public class ProxyServer {
         System.out.println("Original SHA-256: " + hashHex);
         System.out.println("Sending " + totalBlocks + " blocks with window size " + windowSize);
 
-        // Step 5: Sliding window send with RTO retransmission
+        // Step 5: Single-thread window sender
         //
-        // Problem with single-threaded approach:
-        //   After filling the window, proxy blocks on in.readInt() waiting
-        //   for ACK. But if a packet was dropped, client keeps sending
-        //   duplicate ACKs while proxy is stuck — deadlock.
+        // Protocol:
+        // 1) Send one whole window of blocks.
+        // 2) Wait for one ACK from client.
+        // 3) If ACK says full window arrived, move to next window.
+        // 4) If ACK is old or timeout happens, resend same window.
         //
-        // Fix: ACK reader runs in its own thread. Sender loop just sends
-        //   and waits on a lock. ACK reader wakes it up when progress is made.
-
-        // Shared state — arrays so lambda can capture and modify them
-        final int[]     base          = {1};          // oldest unacked block
-        final int[]     nextSeq       = {1};          // next block to send
-        final double[]  estimatedRTT  = {TIMEOUT_MS};
-        final double[]  devRTT        = {0};
-        final int[]     rto           = {TIMEOUT_MS};
-        final long[]    sendTime      = new long[totalBlocks + 1];
-        final boolean[] retransmitting = {false};     // true while we are replaying lost packets
-        final Object    lock          = new Object(); // coordinates sender + ACK reader
+        // ACK meaning in this version:
+        //   ACK = highest contiguous block client has.
+    
+        int base = 1; // first block of current window
 
         long startTime = System.currentTimeMillis();
+        socket.setSoTimeout(TIMEOUT_MS);
+        while (base <= totalBlocks) {
+            int windowStart = base;
+            int windowEnd   = Math.min(windowStart + windowSize - 1, totalBlocks);
 
-        // --- ACK Reader Thread ---
-        // Reads ACKs continuously; updates base or triggers retransmit
-        Thread ackReader = new Thread(() -> {
-            try {
-                while (true) {
-                    int    ackLen = in.readInt();
-                    byte[] ackRaw = new byte[ackLen];
-                    in.readFully(ackRaw);
+            System.out.println("\nSending window [" + windowStart + " .. " + windowEnd + "]");
 
-                    Packet ack = Packet.parse(ackRaw);
-                    if (ack.opcode != Packet.ACK) continue;
+            for (int seq = windowStart; seq <= windowEnd; seq++) {
+                byte[] block     = blocks.get(seq - 1);
+                byte[] encrypted = cipher.encrypt(block);
+                byte[] dataPkt   = Packet.buildData(seq, encrypted);
 
-                    int ackedBlock = ack.blockNumber;
-
-                    synchronized (lock) {
-                        if (ackedBlock >= base[0]) {
-                            // New ACK: update RTO, slide window forward
-                            System.out.println("ACK received for block " + ackedBlock);
-
-                            long sampleRTT  = System.currentTimeMillis() - sendTime[ackedBlock];
-                            estimatedRTT[0] = 0.875 * estimatedRTT[0] + 0.125 * sampleRTT;
-                            devRTT[0]       = 0.75  * devRTT[0] + 0.25 * Math.abs(sampleRTT - estimatedRTT[0]);
-                            rto[0]          = (int) (estimatedRTT[0] + 4 * devRTT[0]);
-
-                            base[0]           = ackedBlock + 1;
-                            retransmitting[0] = false; // fresh ACK — retransmit cycle is done
-                            lock.notifyAll();          // wake sender — window has space now
-
-                        } else if (!retransmitting[0]) {
-                            // Duplicate ACK and we are NOT already retransmitting:
-                            // trigger one retransmit and set the flag so we ignore
-                            // further duplicates until a new ACK arrives
-                            System.out.println("Duplicate ACK for block " + ackedBlock
-                                + " — retransmitting from block " + base[0]);
-                            nextSeq[0]        = base[0];
-                            retransmitting[0] = true;
-                            lock.notifyAll();
-
-                        } else {
-                            // Already retransmitting — ignore this duplicate ACK
-                            System.out.println("Ignoring duplicate ACK for block "
-                                + ackedBlock + " (retransmit already in progress)");
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                // Socket closed when transfer finishes — exit quietly
-            }
-        });
-        ackReader.setDaemon(true); // dies automatically when main thread finishes
-        ackReader.start();
-
-        // --- Sender Loop ---
-        // Sends packets within the window. Waits (releases lock) when
-        // window is full so ACK reader can make progress.
-        while (true) {
-            int     seqToSend;
-            byte[]  packetToSend;
-            boolean dropPacket;
-
-            synchronized (lock) {
-                // All blocks acknowledged — done
-                if (base[0] > totalBlocks) break;
-
-                // If window has space, prepare exactly one packet and let I/O happen outside the lock.
-                if (nextSeq[0] <= totalBlocks && nextSeq[0] < base[0] + windowSize) {
-                    seqToSend = nextSeq[0];
-
-                    byte[] block     = blocks.get(seqToSend - 1);
-                    byte[] encrypted = cipher.encrypt(block);
-                    packetToSend     = Packet.buildData(seqToSend, encrypted);
-
-                    sendTime[seqToSend] = System.currentTimeMillis();
-                    nextSeq[0]++;
-                    dropPacket = dropEnabled && random.nextInt(100) == 0;
-                } else {
-                    // Window is full (or all data has been sent). Wait for ACK progress or timeout.
-                    try {
-                        lock.wait(rto[0]);
-                    } catch (InterruptedException e) {
-                        break;
-                    }
-
-                    // If no ACK advanced base in time, trigger Go-Back-N style retransmission.
-                    if (base[0] <= totalBlocks) {
-                        long oldestSent = sendTime[base[0]];
-                        if (oldestSent > 0 && System.currentTimeMillis() - oldestSent > rto[0]) {
-                            System.out.println("RTO expired! Retransmitting from block " + base[0]);
-                            nextSeq[0] = base[0];
-                            rto[0]     = Math.min(rto[0] * 2, 60000); // exponential backoff
-                        }
-                    }
+                boolean dropPacket = dropEnabled && random.nextInt(100) == 0;
+                if (dropPacket) {
+                    System.out.println("  [DROP simulated] block " + seq);
                     continue;
                 }
+
+                out.writeInt(dataPkt.length);
+                out.write(dataPkt);
+                out.flush();
+                System.out.println("Sent block " + seq);
             }
 
-            // Actual network I/O happens outside synchronized(lock) so ACK reader can slide base concurrently.
-            if (dropPacket) {
-                System.out.println("  [DROP simulated] block " + seqToSend);
-            } else {
-                out.writeInt(packetToSend.length);
-                out.write(packetToSend);
-                out.flush();
-                System.out.println("Sent block " + seqToSend);
+            try {
+                int ackLen = in.readInt();
+                byte[] ackRaw = new byte[ackLen];
+                in.readFully(ackRaw);
+                Packet ack = Packet.parse(ackRaw);
+
+                if (ack.opcode != Packet.ACK) {
+                    System.out.println("Received non-ACK packet while waiting. Resending same window.");
+                    continue;
+                }
+
+                int ackedBlock = ack.blockNumber;
+                System.out.println("Window ACK received: " + ackedBlock);
+
+                if (ackedBlock >= windowEnd) {
+                    // Client confirms this whole window arrived.
+                    base = windowEnd + 1;
+                } else if (ackedBlock < windowStart) {
+                    // Old ACK means something in this window was missing.
+                    // Keep base unchanged and resend this same window.
+                    System.out.println("Old ACK detected. Resending window [" + windowStart + " .. " + windowEnd + "]");
+                } else {
+                    // Partial ACK (rare in this protocol). Move to next missing block.
+                    base = ackedBlock + 1;
+                    System.out.println("Partial ACK. Continuing from block " + base);
+                }
+            } catch (SocketTimeoutException e) {
+                // No ACK arrived in time. Resend the same window.
+                System.out.println("RTO expired waiting for window ACK. Resending window [" + windowStart + " .. " + windowEnd + "]");
             }
         }
 
@@ -249,37 +197,59 @@ public class ProxyServer {
         double throughput = kilobytes / seconds;
 
         System.out.printf("Transfer complete. Throughput: %.2f KB/s%n", throughput);
-        updateHTML(windowSize, dropEnabled, throughput);
+        updateHTML(windowSize, dropEnabled, throughput, pairNumber);
 
         socket.close();
     }
 
-    // Write throughput result into throughput.html (pair 1, localhost)
-    private static void updateHTML(int windowSize, boolean drop, double throughputKBs) {
+    // Write throughput result into the HTML results table.
+    private static void updateHTML(int windowSize, boolean drop, double throughputKBs, int pair) {
         try {
-            File   file    = new File(HTML_FILE);
-            String content = Files.readString(file.toPath());
+            Path htmlPath = resolveHtmlPath();
+            String content = Files.readString(htmlPath);
 
             String dropLabel = drop ? "drop" : "nodrop";
-            String cellId    = "p1-w" + windowSize + "-" + dropLabel;
+            String cellId    = "p" + pair + "-w" + windowSize + "-" + dropLabel;
 
-            String oldCell = "id=\"" + cellId + "\">-<";
-            String newCell = "id=\"" + cellId + "\">" + String.format("%.2f", throughputKBs) + "<";
+            // Match the exact <td ... id="cellId" ...>...</td>, whatever current value is.
+            String regex = "(<td[^>]*id=\"" + cellId + "\"[^>]*>)(.*?)(</td>)";
+            String replacement = "$1" + String.format("%.2f KB/s", throughputKBs) + "$3";
 
-            if (content.contains(oldCell)) {
-                content = content.replace(oldCell, newCell);
-                content = content.replace(
-                    "class=\"empty\" id=\"" + cellId + "\"",
-                    "id=\"" + cellId + "\""
-                );
-                Files.writeString(file.toPath(), content);
-                System.out.println("Updated " + HTML_FILE + " cell: " + cellId);
+            if (content.matches("(?s).*" + regex + ".*")) {
+                content = content.replaceFirst("(?s)" + regex, replacement);
+
+                // Remove "empty" class once a value exists.
+                content = content.replace("class=\"empty\" id=\"" + cellId + "\"", "id=\"" + cellId + "\"");
+                content = content.replace("id=\"" + cellId + "\" class=\"empty\"", "id=\"" + cellId + "\"");
+
+                Files.writeString(htmlPath, content);
+                System.out.println("Updated " + htmlPath + " cell: " + cellId);
             } else {
-                System.out.println("Cell already filled or not found: " + cellId);
+                System.out.println("Cell not found in HTML: " + cellId);
             }
         } catch (IOException e) {
             System.out.println("Could not update HTML: " + e.getMessage());
         }
+    }
+
+    // Locate the results HTML file from common run locations.
+    private static Path resolveHtmlPath() {
+        Path cwd = Path.of(System.getProperty("user.dir"));
+
+        // 1) Current working directory
+        Path inCwdPrimary = cwd.resolve(HTML_FILE_PRIMARY);
+        if (Files.exists(inCwdPrimary)) return inCwdPrimary;
+        Path inCwdFallback = cwd.resolve(HTML_FILE_FALLBACK);
+        if (Files.exists(inCwdFallback)) return inCwdFallback;
+
+        // 2) Typical project-root run location
+        Path fromRootPrimary = cwd.resolve("demo/src/main/java/pj2/" + HTML_FILE_PRIMARY);
+        if (Files.exists(fromRootPrimary)) return fromRootPrimary;
+        Path fromRootFallback = cwd.resolve("demo/src/main/java/pj2/" + HTML_FILE_FALLBACK);
+        if (Files.exists(fromRootFallback)) return fromRootFallback;
+
+        // 3) If not found, create/target the primary name in cwd.
+        return inCwdPrimary;
     }
 
     // Fetch a file from a URL using HTTP

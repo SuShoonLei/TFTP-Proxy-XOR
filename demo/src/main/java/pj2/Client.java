@@ -1,5 +1,6 @@
 package pj2;
 
+import java.awt.Desktop;
 import java.io.*;
 import java.net.*;
 import java.nio.file.*;
@@ -10,13 +11,14 @@ import java.util.*;
  * 
 http://localhost:8080/Dice.png
 http://localhost:8080/magic.png
-http://localhost:8080/SU.png
+http://localhost:8080/Su.png
  */
 public class Client {
 
-    private static final String PROXY_HOST  = "pi.cs.oswego.edu";
-    private static final int    PROXY_PORT  = 8080;
-    private static final int    WINDOW_SIZE = 64; // change to 1, 8, or 64 for testing
+    private static final String PROXY_HOST  = "localhost";
+    private static final int    PROXY_PORT  = 5050;
+    private static final int    WINDOW_SIZE = 64; // change to 1, 8, or 64
+    private static final int    WINDOW_WAIT_MS = 350; // wait briefly for the rest of a window
 
     public static void main(String[] args) throws Exception {
         Socket socket = new Socket(PROXY_HOST, PROXY_PORT);
@@ -35,9 +37,11 @@ public class Client {
         System.out.println("Handshake complete. Session key established.");
 
         // Step 2: Send RRQ
-        Scanner scanner = new Scanner(System.in);
-        System.out.print("Enter URL: ");
-        String url = scanner.nextLine().trim();
+        String url;
+        try (Scanner scanner = new Scanner(System.in)) {
+            System.out.print("Enter URL: ");
+            url = scanner.nextLine().trim();
+        }
 
         byte[] rrq = Packet.buildRRQ(url, WINDOW_SIZE);
         out.writeInt(rrq.length);
@@ -45,53 +49,72 @@ public class Client {
         out.flush();
         System.out.println("RRQ sent for: " + url);
 
-        // Step 3: Receive DATA packets with cumulative ACKs
+        // Step 3: Receive one full window, then send one ACK.
+        // ACK meaning: highest contiguous block we have.
         List<byte[]> receivedBlocks = new ArrayList<>();
         int expectedBlock = 1;
+        socket.setSoTimeout(WINDOW_WAIT_MS);
 
         while (true) {
-            int    pktLen = in.readInt();
-            byte[] pktRaw = new byte[pktLen];
-            in.readFully(pktRaw);
+            int windowStart = expectedBlock;
+            int receivedInWindow = 0;
+            boolean sawLastBlock = false;
+            int finalBlockNumber = -1;
 
-            Packet pkt = Packet.parse(pktRaw);
+            // Read packets for this window until:
+            // - full window received, or
+            // - timeout (likely missing packet), or
+            // - we detect final short block
+            while (receivedInWindow < WINDOW_SIZE && !sawLastBlock) {
+                try {
+                    int pktLen = in.readInt();
+                    byte[] pktRaw = new byte[pktLen];
+                    in.readFully(pktRaw);
+                    Packet pkt = Packet.parse(pktRaw);
 
-            if (pkt.opcode == Packet.ERROR) {
-                System.out.println("Error from proxy: " + pkt.errorMsg);
-                break;
-            }
+                    if (pkt.opcode == Packet.ERROR) {
+                        System.out.println("Error from proxy: " + pkt.errorMsg);
+                        expectedBlock = -1;
+                        break;
+                    }
+                    if (pkt.opcode != Packet.DATA) {
+                        continue;
+                    }
 
-            if (pkt.opcode == Packet.DATA) {
-                int blockNum = pkt.blockNumber;
+                    int blockNum = pkt.blockNumber;
+                    if (blockNum == expectedBlock) {
+                        byte[] decrypted = cipher.encrypt(pkt.data);
+                        receivedBlocks.add(decrypted);
+                        expectedBlock++;
+                        receivedInWindow++;
+                        System.out.println("Received block " + blockNum);
 
-                if (blockNum == expectedBlock) {
-                    // In-order: accept and ACK
-                    byte[] decrypted = cipher.encrypt(pkt.data);
-                    receivedBlocks.add(decrypted);
-                    System.out.println("Received block " + blockNum);
-                    expectedBlock++;
-                    sendACK(out, blockNum);
-
-                } else if (blockNum < expectedBlock) {
-                    // Already received — proxy retransmitted an old block
-                    // ACK our current position so proxy knows where we are
-                    System.out.println("Already have block " + blockNum
-                        + " — re-ACKing " + (expectedBlock - 1) + " to catch proxy up");
-                    sendACK(out, expectedBlock - 1);
-
-                } else {
-                    // Future block — gap exists, re-ACK last good block
-                    System.out.println("Out of order block " + blockNum
-                        + ", expected " + expectedBlock
-                        + " — re-ACKing " + (expectedBlock - 1));
-                    sendACK(out, expectedBlock - 1);
-                }
-
-                // Last block is smaller than BLOCK_SIZE — transfer complete
-                if (blockNum == expectedBlock - 1 && pkt.data.length < Packet.BLOCK_SIZE) {
-                    System.out.println("Last block received. Transfer complete.");
+                        if (pkt.data.length < Packet.BLOCK_SIZE) {
+                            sawLastBlock = true;
+                            finalBlockNumber = blockNum;
+                        }
+                    } else if (blockNum < expectedBlock) {
+                        // Duplicate block from retransmission. Ignore it.
+                        System.out.println("Duplicate block " + blockNum + " ignored.");
+                    } else {
+                        // Future block means a gap exists. Ignore this out-of-order block.
+                        System.out.println("Out-of-order block " + blockNum + " ignored. Expected " + expectedBlock);
+                    }
+                } catch (SocketTimeoutException e) {
+                    // End of this send burst.
                     break;
                 }
+            }
+
+            if (expectedBlock == -1) break;
+
+            int ackBlock = expectedBlock - 1;
+            sendACK(out, ackBlock);
+            System.out.println("Sent window ACK: " + ackBlock + " (window started at " + windowStart + ")");
+
+            if (sawLastBlock && ackBlock == finalBlockNumber) {
+                System.out.println("Last partial window confirmed. Transfer complete.");
+                break;
             }
         }
 
@@ -113,6 +136,12 @@ public class Client {
             String hashHex = HexFormat.of().formatHex(hash);
             System.out.println("File size: " + fileBytes.length + " bytes");
             System.out.println("SHA-256: " + hashHex);
+            if (Desktop.isDesktopSupported()) {
+                Desktop.getDesktop().open(outputPath.toFile());
+                System.out.println("Opening file: " + outputPath);
+            } else {
+                System.out.println("Cannot open file automatically. View it at: " + outputPath);
+            }
             System.out.println("File saved to: " + outputPath);
         }
 
